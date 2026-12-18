@@ -65,6 +65,10 @@ TransitionsDock *transitions_dock = nullptr;
 QString newer_version_available;
 
 QTimer load_dock_state_timer;
+// Debounces dock mode (tab) switches; see apply_mode_switch()
+static QTimer *mode_switch_timer = nullptr;
+static bool leave_hidden_tab();
+static void apply_mode_switch();
 QList<QString> loaded_docks;
 
 extern std::list<CanvasDock *> canvas_docks;
@@ -243,12 +247,7 @@ bool version_info_downloaded(void *param, struct file_download_data *file)
 					      obs_data_get_string(extension, "url")});
 			obs_data_release(extension);
 		}
-		for (int i = 0; i < modesTabBar->count(); ++i) {
-			if (modesTabBar->tabData(i) == QString::fromUtf8("Extensions")) {
-				modesTabBar->setTabVisible(i, true);
-				break;
-			}
-		}
+		// The Extensions tab stays hidden in this build
 	}
 	obs_data_array_release(ea);
 
@@ -1537,6 +1536,9 @@ void load_current_profile_config()
 			if (applying_dock_layout) {
 				return;
 			}
+			if (leave_hidden_tab()) {
+				return; // the debounced switch loads the visible tab
+			}
 			auto index = modesTabBar->currentIndex();
 			if (index >= 0) {
 				applying_dock_layout = true;
@@ -2085,6 +2087,62 @@ void open_config_dialog(int tab, const char *create_type)
 }
 extern "C" const struct obs_source_info component_info;
 
+// Moves away from a tab that is hidden in this build (Overlays, Extensions). Returns true if it switched.
+static bool leave_hidden_tab()
+{
+	auto index = modesTabBar->currentIndex();
+	if (index < 0 || modesTabBar->isTabVisible(index)) {
+		return false;
+	}
+	for (int i = 0; i < modesTabBar->count(); i++) {
+		if (modesTabBar->isTabVisible(i)) {
+			modesTabBar->setCurrentIndex(i);
+			return true;
+		}
+	}
+	return false;
+}
+
+// Applies the layout of the current dock mode tab. Called by mode_switch_timer after tab clicks stop.
+static void apply_mode_switch()
+{
+	if (applying_dock_layout) {
+		// a layout is still being applied: try again shortly instead of nesting restoreState()
+		mode_switch_timer->start();
+		return;
+	}
+	if (leave_hidden_tab()) {
+		return; // setCurrentIndex() restarted the timer
+	}
+	auto index = modesTabBar->currentIndex();
+	if (index < 0) {
+		return;
+	}
+	auto d = modesTabBar->tabData(index);
+	const bool fixed = !d.isNull() && d.isValid() && !d.toString().isEmpty();
+	const QString mode = fixed ? d.toString() : modesTabBar->tabText(index);
+	if (mode == modesTab) {
+		return; // clicked away and back: the layout on screen is already this one
+	}
+	applying_dock_layout = true;
+	if (!current_profile_config || !obs_data_get_bool(current_profile_config, "dock_mode_manual_save")) {
+		save_dock_state(modesTab); // modesTab is still the mode whose layout is on screen
+	}
+	modesTab = mode;
+	load_dock_state(mode);
+	if (vendor) {
+		auto d2 = obs_data_create();
+		obs_data_set_string(d2, "name", mode.toUtf8().constData());
+		obs_data_set_bool(d2, "fixed", fixed);
+		obs_websocket_vendor_emit_event(vendor, "switched_dock_mode", d2);
+		obs_data_release(d2);
+	}
+	// The former WIN32 block here set the maximized window's geometry to the screen's work area and called
+	// showMaximized() again, which left OBS in a borderless "fullscreen" state on Windows. Qt keeps a maximized
+	// window maximized on its own, so nothing is needed.
+	applying_dock_layout = false;
+}
+
 bool obs_module_load(void)
 {
 	blog(LOG_INFO, "[Aitum Stream Suite] loaded version %s", PROJECT_VERSION);
@@ -2150,7 +2208,8 @@ bool obs_module_load(void)
 		auto index = modesTabBar->addTab(QString::fromUtf8(obs_module_text(std::get<0>(it).c_str())));
 		modesTabBar->setTabData(index, QString::fromUtf8(std::get<0>(it).c_str()));
 		modesTabBar->setTabIcon(index, generateEmojiQIcon(std::get<2>(it), modesTabBar->palette().color(QPalette::Text)));
-		modesTabBar->setTabVisible(index, !std::get<3>(it) || QString::fromUtf8("Overlays") == modesTabBar->tabData(index));
+		// Overlays and Extensions (the flagged tabs) are hidden in this build
+		modesTabBar->setTabVisible(index, !std::get<3>(it));
 		modesTabBar->setTabToolTip(index, QString::fromUtf8(obs_module_text(std::get<0>(it).c_str())));
 	}
 	toolbar->addWidget(modesTabBar);
@@ -2182,44 +2241,16 @@ bool obs_module_load(void)
 	toolbar->widgetForAction(addModeAction)->setProperty("class", "icon-plus");
 	toolbar->addSeparator();
 
-	QObject::connect(modesTabBar, &QTabBar::currentChanged, [](int index) {
-		applying_dock_layout = true;
-		if (!current_profile_config || !obs_data_get_bool(current_profile_config, "dock_mode_manual_save")) {
-			save_dock_state(modesTab);
-		}
-		auto d = modesTabBar->tabData(index);
-		if (!d.isNull() && d.isValid() && !d.toString().isEmpty()) {
-			modesTab = d.toString();
-			load_dock_state(d.toString());
-			if (vendor) {
-				auto d2 = obs_data_create();
-				obs_data_set_string(d2, "name", d.toString().toUtf8().constData());
-				obs_data_set_bool(d2, "fixed", true);
-				obs_websocket_vendor_emit_event(vendor, "switched_dock_mode", d2);
-				obs_data_release(d2);
-			}
-		} else {
-			modesTab = modesTabBar->tabText(index);
-			load_dock_state(modesTabBar->tabText(index));
-			if (vendor) {
-				auto d2 = obs_data_create();
-				obs_data_set_string(d2, "name", modesTabBar->tabText(index).toUtf8().constData());
-				obs_data_set_bool(d2, "fixed", false);
-				obs_websocket_vendor_emit_event(vendor, "switched_dock_mode", d2);
-				obs_data_release(d2);
-			}
-		}
-#ifdef WIN32
-		const auto main_window = static_cast<QMainWindow *>(obs_frontend_get_main_window());
-		if (main_window && main_window->isMaximized()) {
-			auto geo = main_window->screen()->availableGeometry();
-			if (main_window->geometry() != geo) {
-				main_window->setGeometry(geo);
-				main_window->showMaximized();
-			}
-		}
-#endif // WIN32
-		applying_dock_layout = false;
+	// Switching tabs only restarts a short timer; the layout is applied once the clicking stops.
+	// Applying layouts for every click (restoreState() on top of a running restoreState()) crashed OBS
+	// in Qt6Widgets when tabs were switched quickly.
+	mode_switch_timer = new QTimer(modesTabBar);
+	mode_switch_timer->setSingleShot(true);
+	mode_switch_timer->setInterval(150);
+	QObject::connect(mode_switch_timer, &QTimer::timeout, [] { apply_mode_switch(); });
+	QObject::connect(modesTabBar, &QTabBar::currentChanged, [](int) {
+		load_dock_state_timer.stop();
+		mode_switch_timer->start();
 	});
 
 	QObject::connect(modesTabBar, &QTabBar::customContextMenuRequested, [] {
@@ -2480,25 +2511,7 @@ bool obs_module_load(void)
 	aitumSettingsWidget->setObjectName("AitumStreamSuiteSettingsButton");
 	QObject::connect(aitumSettingsAction, &QAction::triggered, [] { open_config_dialog(0, nullptr); });
 
-	// Contribute Button
-	auto contributeButton = toolbar->addAction(generateEmojiQIcon("❤️", toolbar->palette().color(QPalette::Text)),
-						   QString::fromUtf8(obs_module_text("Donate")));
-	contributeButton->setProperty("themeID", "icon-aitum-donate");
-	contributeButton->setProperty("class", "icon-aitum-donate");
-	toolbar->widgetForAction(contributeButton)->setProperty("themeID", "icon-aitum-donate");
-	toolbar->widgetForAction(contributeButton)->setProperty("class", "icon-aitum-donate");
-	contributeButton->setToolTip(QString::fromUtf8(obs_module_text("AitumStreamSuiteDonate")));
-	QAction::connect(contributeButton, &QAction::triggered,
-			 [] { QDesktopServices::openUrl(QUrl("https://aitum.tv/contribute")); });
-
-	// Aitum Button
-	auto aitumButton = toolbar->addAction(QIcon(":/aitum/media/aitum.png"), QString::fromUtf8(obs_module_text("Aitum")));
-	aitumButton->setProperty("themeID", "icon-aitum");
-	aitumButton->setProperty("class", "icon-aitum");
-	toolbar->widgetForAction(aitumButton)->setProperty("themeID", "icon-aitum");
-	toolbar->widgetForAction(aitumButton)->setProperty("class", "icon-aitum");
-	aitumButton->setToolTip(QString::fromUtf8("https://aitum.tv"));
-	QAction::connect(aitumButton, &QAction::triggered, [] { QDesktopServices::openUrl(QUrl("https://aitum.tv")); });
+	// Donate (heart) and Aitum website buttons removed in this build
 
 	auto addCanvas = toolbar->addAction(QString::fromUtf8(obs_module_text("AddCanvas")));
 	QAction::connect(addCanvas, &QAction::triggered, [] { open_config_dialog(1, nullptr); });
@@ -2614,7 +2627,10 @@ void TabToolBar::checkOrientation() const
 void TabToolBar::resizeEvent(QResizeEvent *event)
 {
 	load_dock_state_timer.stop();
-	if (!applying_dock_layout && !isFloating()) {
+	const bool switch_pending = mode_switch_timer && mode_switch_timer->isActive();
+	// While a tab switch is pending, the window still shows the previous tab's layout: saving now would
+	// store it under the new tab's name.
+	if (!applying_dock_layout && !switch_pending && !isFloating()) {
 		auto main_window = static_cast<QMainWindow *>(obs_frontend_get_main_window());
 		if (!main_window) {
 			return;
@@ -2681,7 +2697,7 @@ void obs_module_post_load()
 	load_dock_state_timer.setInterval(100);
 	load_dock_state_timer.setSingleShot(true);
 	QObject::connect(&load_dock_state_timer, &QTimer::timeout, []() {
-		if (applying_dock_layout) {
+		if (applying_dock_layout || (mode_switch_timer && mode_switch_timer->isActive())) {
 			return;
 		}
 		auto index = modesTabBar->currentIndex();
