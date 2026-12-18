@@ -1096,7 +1096,22 @@ void ScenesDock::FinishedLoading()
 
 void ScenesDock::UpdateCanvasFromDockList(QList<QDockWidget *> visible_canvas_docks)
 {
-	auto dock_name = visible_canvas_docks.first()->objectName();
+	if (visible_canvas_docks.isEmpty()) {
+		return;
+	}
+	auto main_window = static_cast<QMainWindow *>(obs_frontend_get_main_window());
+	auto main_dock = main_window ? main_window->findChild<QDockWidget *>(QStringLiteral("AitumStreamSuiteMainCanvas"))
+				     : nullptr;
+	if (!main_dock && main_window) {
+		main_dock = main_window->findChild<QDockWidget *>(QStringLiteral("previewDock"));
+	}
+	// After switching dock modes, show the main canvas's scenes whenever the main canvas is part of the
+	// new layout. Before, the docks kept showing an extra canvas (for example the vertical one) that had
+	// focus in the previous mode, which looked as if all scenes and sources were gone.
+	if (main_dock && visible_canvas_docks.contains(main_dock)) {
+		handleFocusChange(nullptr, main_dock->widget());
+		return;
+	}
 	if (canvasDock) {
 		if (std::find(canvas_docks.begin(), canvas_docks.end(), canvasDock) == canvas_docks.end()) {
 			canvasDock = nullptr;
@@ -1107,18 +1122,8 @@ void ScenesDock::UpdateCanvasFromDockList(QList<QDockWidget *> visible_canvas_do
 		}
 		return;
 	}
-
-	auto main_window = static_cast<QMainWindow *>(obs_frontend_get_main_window());
-	auto main_dock = main_window->findChild<QDockWidget *>(QStringLiteral("AitumStreamSuiteMainCanvas"));
-	if (!main_dock) {
-		main_dock = main_window->findChild<QDockWidget *>(QStringLiteral("previewDock"));
-	}
-	if (!main_dock) {
-		return;
-	}
-	if (!visible_canvas_docks.contains(main_dock)) {
-		handleFocusChange(nullptr, visible_canvas_docks.first()->widget());
-	}
+	// the main canvas is not in this layout: follow the first canvas that is
+	handleFocusChange(nullptr, visible_canvas_docks.first()->widget());
 }
 
 void ScenesDock::MainSceneChanged()

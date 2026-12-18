@@ -940,9 +940,43 @@ void load_dock_state(QString mode)
 	if (stats_dock) {
 		QMetaObject::invokeMethod(stats_dock, "LoadMode", Qt::QueuedConnection, Q_ARG(QString, mode));
 	}
-	if (scenes_dock && !visible_canvas_docks.isEmpty()) {
-		QMetaObject::invokeMethod(scenes_dock, "UpdateCanvasFromDockList",
-					  Q_ARG(QList<QDockWidget *>, visible_canvas_docks));
+	if (scenes_dock) {
+		// Pick the canvas for the Scenes/Sources docks only after the queued LoadMode calls above have run:
+		// they can still show or hide canvas docks for this mode, so a list made now can point at a canvas
+		// (for example the vertical one) that is not part of the new layout.
+		QMetaObject::invokeMethod(
+			scenes_dock,
+			[] {
+				auto mw = static_cast<QMainWindow *>(obs_frontend_get_main_window());
+				if (!mw || !scenes_dock) {
+					return;
+				}
+				QList<QDockWidget *> visible;
+				auto md = mw->findChild<QDockWidget *>(QStringLiteral("AitumStreamSuiteMainCanvas"));
+				if (!md) {
+					md = mw->findChild<QDockWidget *>(QStringLiteral("previewDock"));
+				}
+				if (md && md->isVisible()) {
+					visible.append(md);
+				}
+				for (const auto &it : canvas_docks) {
+					auto dw = qobject_cast<QDockWidget *>(it->parentWidget());
+					if (dw && dw->isVisible()) {
+						visible.append(dw);
+					}
+				}
+				for (const auto &it : canvas_clone_docks) {
+					auto dw = qobject_cast<QDockWidget *>(it->parentWidget());
+					if (dw && dw->isVisible()) {
+						visible.append(dw);
+					}
+				}
+				if (!visible.isEmpty()) {
+					QMetaObject::invokeMethod(scenes_dock, "UpdateCanvasFromDockList", Qt::DirectConnection,
+								  Q_ARG(QList<QDockWidget *>, visible));
+				}
+			},
+			Qt::QueuedConnection);
 	}
 	if (reset_func) {
 		reset_func();
